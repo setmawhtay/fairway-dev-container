@@ -1,0 +1,133 @@
+FROM ubuntu:22.04
+
+# Prevent interactive prompts
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Install system dependencies
+RUN apt-get update && apt-get install -y \
+    curl \
+    wget \
+    git \
+    nano \
+    vim \
+    unzip \
+    software-properties-common \
+    nginx \
+    supervisor \
+    zsh \
+    unixodbc \
+    unixodbc-dev \
+    freetds-bin \
+    freetds-common
+
+# Install PHP 8.3
+RUN add-apt-repository ppa:ondrej/php -y \
+    && apt-get update \
+    && apt-get install -y \
+        php8.3 \
+        php8.3-fpm \
+        php8.3-mysql \
+        php8.3-curl \
+        php8.3-gd \
+        php8.3-mbstring \
+        php8.3-xml \
+        php8.3-zip \
+        php8.3-bcmath \
+        php8.3-soap \
+        php8.3-intl \
+        php8.3-sybase \
+        # Install php8.3-dev required for building PECL extensions
+        php8.3-dev
+
+# Install SQL Server tools and ODBC driver
+# Add Microsoft repository key and list
+RUN curl https://packages.microsoft.com/keys/microsoft.asc | apt-key add - \
+    && curl https://packages.microsoft.com/config/ubuntu/22.04/prod.list > /etc/apt/sources.list.d/mssql-release.list \
+    && apt-get update \
+    && ACCEPT_EULA=Y apt-get install -y msodbcsql17
+
+# Install sqlsrv and pdo_sqlsrv extensions using PECL
+# This builds and installs the extensions
+RUN pecl install sqlsrv pdo_sqlsrv
+
+# Enable the extensions by creating .ini files in the mods-available directory
+# This makes them available to be enabled for different SAPIs (CLI, FPM)
+RUN echo "extension=sqlsrv" > /etc/php/8.3/mods-available/sqlsrv.ini \
+    && echo "extension=pdo_sqlsrv" > /etc/php/8.3/mods-available/pdo_sqlsrv.ini
+
+# Link the .ini files to activate the extensions for both CLI and FPM
+# This ensures they are loaded when PHP runs via command line or through FPM
+RUN ln -s /etc/php/8.3/mods-available/sqlsrv.ini /etc/php/8.3/cli/conf.d/20-sqlsrv.ini \
+    && ln -s /etc/php/8.3/mods-available/pdo_sqlsrv.ini /etc/php/8.3/cli/conf.d/20-pdo_sqlsrv.ini \
+    && ln -s /etc/php/8.3/mods-available/sqlsrv.ini /etc/php/8.3/fpm/conf.d/20-sqlsrv.ini \
+    && ln -s /etc/php/8.3/mods-available/pdo_sqlsrv.ini /etc/php/8.3/fpm/conf.d/20-pdo_sqlsrv.ini
+
+# Install Node.js 22
+RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+    && apt-get install -y nodejs
+
+# Install Composer
+RUN curl -sS https://getcomposer.org/installer | php \
+    && mv composer.phar /usr/local/bin/composer \
+    && chmod +x /usr/local/bin/composer
+
+# Install MySQL Client
+RUN apt-get update && apt-get install -y mysql-client
+
+# Configure PHP-FPM
+RUN sed -i 's/;cgi.fix_pathinfo=1/cgi.fix_pathinfo=0/' /etc/php/8.3/fpm/php.ini
+RUN sed -i 's/listen = \/run\/php\/php8.3-fpm.sock/listen = 127.0.0.1:9000/' /etc/php/8.3/fpm/pool.d/www.conf
+
+RUN mkdir -p /run/php
+# Optional: set ownership
+RUN chown www-data:www-data /run/php
+
+# Configure Nginx
+RUN rm /etc/nginx/sites-enabled/default
+RUN echo "server {\n\
+    listen 80;\n\
+    server_name localhost;\n\
+    root /var/www/html/public;\n\
+    index index.php index.html;\n\
+    \n\
+    location / {\n\
+        try_files \$uri \$uri/ /index.php?\$query_string;\n\
+    }\n\
+    \n\
+    location ~ \.php$ {\n\
+        fastcgi_pass 127.0.0.1:9000;\n\
+        fastcgi_index index.php;\n\
+        fastcgi_param SCRIPT_FILENAME \$document_root\$fastcgi_script_name;\n\
+        include fastcgi_params;\n\
+    }\n\
+}" > /etc/nginx/sites-available/default
+
+RUN ln -s /etc/nginx/sites-available/default /etc/nginx/sites-enabled/
+
+# Setup supervisor
+RUN echo "[supervisord]\n\
+nodaemon=true\n\
+\n\
+[program:php-fpm]\n\
+command=/usr/sbin/php-fpm8.3 -F\n\
+autostart=true\n\
+autorestart=true\n\
+\n\
+[program:nginx]\n\
+command=/usr/sbin/nginx -g \"daemon off;\"\n\
+autostart=true\n\
+autorestart=true" > /etc/supervisor/conf.d/supervisord.conf
+
+# Install oh-my-zsh
+# Note: The install script needs to run in a shell that supports sourcing.
+# Using sh -c with bash explicitly often works better.
+RUN bash -c "sh -c \"\$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)\" \"\" --unattended"
+
+# Set working directory
+WORKDIR /var/www/html
+
+# Expose ports
+EXPOSE 80 3000
+
+# Start services
+CMD ["/usr/bin/supervisord", "-c", "/etc/supervisor/conf.d/supervisord.conf"]
